@@ -1,0 +1,79 @@
+name: imagem
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - Dockerfile
+      - pacotes_apt.txt
+      - 'montar/**'
+      - '.github/workflows/imagem.yml'
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: imagem
+  cancel-in-progress: false
+
+env:
+  IMAGEM: ghcr.io/pedrordr/kit-imagem-blender
+
+jobs:
+  montar:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Liberar disco (a base runpod/pytorch devel ocupa dezenas de GB)
+        run: |
+          df -h / /mnt
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift /usr/local/share/powershell \
+            /usr/local/lib/node_modules /opt/microsoft /opt/google
+          sudo docker image prune -af
+          sudo apt-get clean
+          df -h / /mnt
+
+      - name: FFmpeg 9.x do BtbN (url e sha256 publicados)
+        id: ffmpeg
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 montar/ffmpeg_asset.py | tee -a "$GITHUB_OUTPUT"
+
+      - name: Etiqueta
+        id: tag
+        run: echo "tag=blender-4.5.16-$(date -u +%Y%m%d)-${GITHUB_SHA::7}" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Montar
+        run: |
+          docker build --platform linux/amd64 \
+            --build-arg FFMPEG_URL="${{ steps.ffmpeg.outputs.url }}" \
+            --build-arg FFMPEG_SHA256="${{ steps.ffmpeg.outputs.sha256 }}" \
+            --build-arg GIT_SHA="${GITHUB_SHA}" \
+            -t "$IMAGEM:${{ steps.tag.outputs.tag }}" .
+          df -h /
+
+      - name: Conferir de novo num container limpo
+        run: docker run --rm --entrypoint /bin/bash "$IMAGEM:${{ steps.tag.outputs.tag }}" -c 'python3.11 -B /opt/ue/montar/conferir.py && cat /opt/ue/IMAGEM_KIT.json'
+
+      - name: Publicar no GHCR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker push "$IMAGEM:${{ steps.tag.outputs.tag }}"
+          docker tag "$IMAGEM:${{ steps.tag.outputs.tag }}" "$IMAGEM:latest"
+          docker push "$IMAGEM:latest"
+          digest="$(docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGEM:${{ steps.tag.outputs.tag }}")"
+          tamanho="$(docker image inspect --format '{{.Size}}' "$IMAGEM:${{ steps.tag.outputs.tag }}")"
+          {
+            echo "## Imagem publicada"
+            echo "- etiqueta: \`$IMAGEM:${{ steps.tag.outputs.tag }}\`"
+            echo "- digest: \`$digest\`"
+            echo "- tamanho descomprimido: $tamanho bytes"
+            echo "- ffmpeg: ${{ steps.ffmpeg.outputs.nome }}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "IMAGEM_PUBLICADA $digest $tamanho"
